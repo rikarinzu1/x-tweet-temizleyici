@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>X Tweet Temizleyici</title>
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;max-width:820px;margin:20px auto;padding:0 16px;background:#f5f5f7;color:#111}
+  h1{font-size:22px;margin:8px 0 14px}
+  .card{background:#fff;border:1px solid #ddd;border-radius:10px;padding:14px;margin-bottom:14px}
+  input[type=text],textarea{width:100%;padding:8px;box-sizing:border-box;font-size:14px;border:1px solid #ccc;border-radius:6px}
+  textarea{min-height:90px;font-family:monospace}
+  button{padding:8px 14px;border:0;border-radius:8px;background:#111;color:#fff;cursor:pointer;font-size:14px;margin:4px 6px 4px 0}
+  button:disabled{opacity:.4;cursor:default}
+  button.danger{background:#c0392b}
+  button.light{background:#e5e5ea;color:#111}
+  .muted{color:#666;font-size:13px;line-height:1.5}
+  .tweet{border-bottom:1px solid #eee;padding:8px 0;display:flex;gap:10px;align-items:flex-start;font-size:14px;cursor:pointer}
+  .tweet .txt{flex:1;word-break:break-word;white-space:pre-wrap}
+  .tweet small{color:#777}
+  #list{max-height:460px;overflow:auto}
+  #log{font-family:monospace;font-size:12px;max-height:180px;overflow:auto;background:#111;color:#0f0;padding:8px;border-radius:8px;white-space:pre-wrap}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+</style>
+</head>
+<body>
+<h1>X Tweet Temizleyici</h1>
+
+<div class="card">
+  <p class="muted">
+    1) <b>developer.x.com</b> üzerinde bir uygulama oluştur. Kimlik doğrulama türü: <b>Web App (public client / PKCE)</b>.<br>
+    2) Callback URL olarak <b>bu sayfanın tam adresini</b> ekle (aşağıda gösterilen adres). Dosyayı açtığın adres birebir aynı olmalı.<br>
+    3) Uygulamanın <b>Client ID</b> değerini aşağıya yapıştır ve bağlan.
+  </p>
+  <p class="muted">Callback URL bu sayfada: <code id="redirectShow"></code></p>
+  <input type="text" id="clientId" value="M3lVSXRhb1BoWEMtOVRNN0d1TUg6MTpjaQ" placeholder="Client ID">
+  <p class="row">
+    <button id="loginBtn">X hesabımı bağla</button>
+    <button id="logoutBtn" class="light">Bağlantıyı kopar</button>
+    <span id="whoami" class="muted"></span>
+  </p>
+</div>
+
+<div class="card">
+  <p class="row">
+    <button id="loadBtn" disabled>Tweetlerimi çek (100'lük sayfa)</button>
+    <button id="moreBtn" class="light" disabled>Daha fazla çek</button>
+    <span id="count" class="muted"></span>
+  </p>
+  <p class="row">
+    <button id="selOldBtn" class="light" disabled>Son 24 saat hariç hepsini seç</button>
+    <button id="selAllBtn" class="light" disabled>Listedekilerin hepsini seç</button>
+    <button id="selNoneBtn" class="light" disabled>Seçimi temizle</button>
+    <button id="delSelBtn" class="danger" disabled>Seçilenleri sil</button>
+  </p>
+  <div id="list"></div>
+</div>
+
+<div class="card">
+  <p class="muted">Arşiv dosyandaki (tweets.js) tweet ID'lerini buraya yapıştırıp silebilirsin. Her satıra veya boşluğa bir ID.</p>
+  <textarea id="idsBox" placeholder="1234567890123456789&#10;1234567890123456780"></textarea>
+  <p><button id="delIdsBtn" class="danger" disabled>Bu ID'leri sil</button></p>
+</div>
+
+<div class="card">
+  <p class="muted">Günlük</p>
+  <div id="log"></div>
+</div>
+
+<script>
+const REDIRECT = location.origin + location.pathname;
+const SCOPES = 'tweet.read tweet.write users.read offline.access';
+const API = 'https://api.x.com/2';
+
+let token = sessionStorage.getItem('xToken');
+let userId = null;
+let tweets = [];
+let nextToken = null;
+
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function log(m) {
+  const el = $('log');
+  el.textContent += new Date().toLocaleTimeString() + '  ' + m + '\n';
+  el.scrollTop = el.scrollHeight;
+}
+
+function b64url(buf) {
+  return btoa(String.fromCharCode(...new Uint8Array(buf)))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function randStr(n) {
+  const a = new Uint8Array(n);
+  crypto.getRandomValues(a);
+  return b64url(a);
+}
+async function sha256(s) {
+  return crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+}
+
+async function login() {
+  const cid = $('clientId').value.trim();
+  if (!cid) { alert('Client ID gir'); return; }
+  const verifier = randStr(32);
+  const challenge = b64url(await sha256(verifier));
+  const state = randStr(16);
+  sessionStorage.setItem('pkce', JSON.stringify({ verifier, state, cid }));
+  const p = new URLSearchParams({
+    response_type: 'code',
+    client_id: cid,
+    redirect_uri: REDIRECT,
+    scope: SCOPES,
+    state,
+    code_challenge: challenge,
+    code_challenge_method: 'S256'
+  });
+  location.href = 'https://x.com/i/oauth2/authorize?' + p.toString();
+}
+
+async function handleCallback() {
+  const q = new URLSearchParams(location.search);
+  const code = q.get('code');
+  if (!code) return;
+  history.replaceState({}, '', location.pathname);
+  const s = JSON.parse(sessionStorage.getItem('pkce') || 'null');
+  if (!s || s.state !== q.get('state')) { log('State uyuşmadı, tekrar bağlan.'); return; }
+  const body = new URLSearchParams({
+    grant_type: 'authorization_code',
+    code,
+    client_id: s.cid,
+    redirect_uri: REDIRECT,
+    code_verifier: s.verifier
+  });
+  try {
+    const r = await fetch(API + '/oauth2/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body
+    });
+    const j = await r.json();
+    if (!r.ok) { log('Token hatası: ' + JSON.stringify(j)); return; }
+    token = j.access_token;
+    sessionStorage.setItem('xToken', token);
+    sessionStorage.removeItem('pkce');
+    log('Bağlandı.');
+  } catch (e) {
+    log('Token isteği başarısız (tarayıcı engellemiş olabilir): ' + e.message);
+  }
+}
+
+function logout() {
+  token = null; userId = null; tweets = []; nextToken = null;
+  sessionStorage.removeItem('xToken');
+  $('whoami').textContent = '';
+  render();
+  log('Bağlantı koparıldı.');
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ Authorization: 'Bearer ' + token }, opts.headers || {});
+  const r = await fetch(API + path, Object.assign({}, opts, { headers }));
+  if (r.status === 429) {
+    const reset = parseInt(r.headers.get('x-rate-limit-reset') || '0', 10);
+    const wait = Math.max(1000, reset * 1000 - Date.now());
+    log('Limit doldu, ' + Math.ceil(wait / 1000) + ' sn bekleniyor...');
+    await sleep(wait);
+    return api(path, opts);
+  }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(JSON.stringify(j));
+  return j;
+}
+
+async function ensureUser() {
+  if (userId) return;
+  const me = await api('/users/me');
+  userId = me.data.id;
+  $('whoami').textContent = '@' + me.data.username;
+}
+
+async function loadTweets() {
+  try {
+    await ensureUser();
+    const params = new URLSearchParams({ max_results: '100', exclude: 'retweets', 'tweet.fields': 'created_at' });
+    if (nextToken) params.set('pagination_token', nextToken);
+    const j = await api('/users/' + userId + '/tweets?' + params.toString());
+    (j.data || []).forEach(t => tweets.push(t));
+    nextToken = j.meta && j.meta.next_token ? j.meta.next_token : null;
+    log((j.data ? j.data.length : 0) + ' tweet çekildi. Listede toplam: ' + tweets.length);
+    render();
+  } catch (e) {
+    log('Hata: ' + e.message);
+  }
+}
+
+async function deleteIds(ids) {
+  if (!ids.length) return;
+  if (!confirm(ids.length + ' gönderi silinecek. Bu işlem geri alınamaz. Devam?')) return;
+  let ok = 0;
+  for (const id of ids) {
+    try {
+      const j = await api('/tweets/' + id, { method: 'DELETE' });
+      if (j.data && j.data.deleted) {
+        ok++;
+        tweets = tweets.filter(t => t.id !== id);
+        log('Silindi: ' + id);
+      } else {
+        log('Silinmedi: ' + id);
+      }
+    } catch (e) {
+      log('Hata ' + id + ': ' + e.message);
+    }
+    await sleep(400);
+  }
+  log('Bitti. Başarılı: ' + ok + ' / ' + ids.length);
+  render();
+}
+
+function render() {
+  const list = $('list');
+  list.innerHTML = '';
+  tweets.forEach(t => {
+    const row = document.createElement('label');
+    row.className = 'tweet';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'sel';
+    cb.value = t.id;
+    const d = document.createElement('div');
+    d.className = 'txt';
+    const s = document.createElement('small');
+    s.textContent = (t.created_at || '').slice(0, 10) + ' · ' + t.id;
+    const p = document.createElement('div');
+    p.textContent = t.text;
+    d.append(s, p);
+    row.append(cb, d);
+    list.append(row);
+  });
+  const connected = !!token;
+  const hasList = tweets.length > 0;
+  $('count').textContent = tweets.length + ' tweet listede';
+  $('loadBtn').disabled = !connected;
+  $('moreBtn').disabled = !connected || !nextToken;
+  $('selAllBtn').disabled = !hasList;
+  $('selOldBtn').disabled = !hasList;
+  $('selNoneBtn').disabled = !hasList;
+  $('delSelBtn').disabled = !connected || !hasList;
+  $('delIdsBtn').disabled = !connected;
+  $('loginBtn').disabled = connected;
+  $('logoutBtn').disabled = !connected;
+}
+
+$('redirectShow').textContent = REDIRECT;
+$('loginBtn').onclick = login;
+$('logoutBtn').onclick = logout;
+$('loadBtn').onclick = () => { tweets = []; nextToken = null; loadTweets(); };
+$('moreBtn').onclick = loadTweets;
+$('selAllBtn').onclick = () => document.querySelectorAll('.sel').forEach(c => c.checked = true);
+$('selOldBtn').onclick = () => {
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  let n = 0;
+  document.querySelectorAll('.sel').forEach(c => {
+    const t = tweets.find(x => x.id === c.value);
+    const old = t && t.created_at && new Date(t.created_at).getTime() < cutoff;
+    c.checked = !!old;
+    if (old) n++;
+  });
+  log(n + ' eski gönderi seçildi, son 24 saat içindekiler dışarıda.');
+};
+$('selNoneBtn').onclick = () => document.querySelectorAll('.sel').forEach(c => c.checked = false);
+$('delSelBtn').onclick = () => {
+  const ids = [...document.querySelectorAll('.sel:checked')].map(c => c.value);
+  deleteIds(ids);
+};
+$('delIdsBtn').onclick = () => {
+  const ids = [...new Set($('idsBox').value.split(/\s+/).filter(x => /^\d+$/.test(x)))];
+  if (!ids.length) { alert('Geçerli ID bulunamadı'); return; }
+  deleteIds(ids);
+};
+
+(async () => {
+  await handleCallback();
+  if (token) log('Oturum açık.');
+  render();
+})();
+</script>
+</body>
+</html>
